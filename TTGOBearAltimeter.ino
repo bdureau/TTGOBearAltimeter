@@ -1,5 +1,5 @@
 /*
-    TTGO Bear Altimeter ver0.5
+    TTGO Bear Altimeter ver0.6
     Copyright Boris du Reau 2012-2025
     This is using a BMP085 or BMP180 presure sensor
     An ADXL345 for the accelerometer
@@ -21,6 +21,11 @@
     change apogee detection
     adding support for BMP280
 
+    Major changes on version 0.6
+    Code clean up
+    Accelerometer calibration (command j, see accelcal.h): the board is put on its
+    6 faces, the offsets and gains of the ADXL345 are saved in the ESP32 Preferences
+    and the corrected values are displayed, logged and sent in the telemetry
 */
 
 
@@ -43,6 +48,7 @@
 #include "logger_i2c_eeprom.h"
 #include "kalman.h"
 #include <Adafruit_ADXL345_U.h>
+#include "accelcal.h"
 #include <Pangodream_18650_CL.h>
 
 #include "images/bear_altimeters128x128.h"
@@ -91,7 +97,7 @@ Preferences preferences;
 #define CONV_FACTOR 1.8
 #define READS 20
 #define MAJOR_VERSION 0
-#define MINOR_VERSION 5
+#define MINOR_VERSION 6
 #define BOARD_FIRMWARE "TTGOBearAltimeter"
 #ifndef RX1
 #define RX1 33
@@ -148,6 +154,43 @@ long currAltitude;
 long diplayedFlightNbr = 0;
 long currentCurveType = 0;
 long apogeeAltitude;
+
+// Create filter instance (adjust Q and R according to your launch dynamics)
+KalmanFilter altiFilter(0.2f, 4.0f, 0.0f, 1.0f);
+
+void setupFlightSensors() {
+    Wire.begin();
+    
+    // Initialize the barometer
+    if (!bmp.begin()) {
+        // Handle sensor failure
+    }
+
+    // Read the baseline ground altitude to initialize the filter state
+    float groundAltitude = 0.0f;
+    #if defined(BMP280_sensor)
+    groundAltitude = bmp.readAltitude();
+    #elif defined(BMP085_180)
+    groundAltitude = bmp.readAltitude(101325.0f);
+    #endif
+
+    // Seed the filter with the initial ground altitude
+    altiFilter.init(0.2f, 4.0f, groundAltitude, 1.0f);
+}
+
+float getFilteredAltitude() {
+    float rawAltitude = 0.0f;
+
+    #if defined(BMP280_sensor)
+    rawAltitude = bmp.readAltitude();
+    #elif defined(BMP085_180)
+    rawAltitude = bmp.readAltitude(101325.0f);
+    #endif
+
+    // Feed raw measurement into the filter and retrieve smoothed output
+    return altiFilter.update(rawAltitude);
+}
+
 //nbr of measures to do so that we are sure that apogee has been reached
 unsigned long measures = 5;
 /*
@@ -334,16 +377,19 @@ void setup() {
   tft.drawString("Initializing....", 6, 185);
   //beepAltiVersion(MAJOR_VERSION, MINOR_VERSION);
   // init Kalman filter
-  KalmanInit();
+  //KalmanInit();
+  setupFlightSensors();
   // let's do some dummy altitude reading
   // to initialise the Kalman filter
   for (int i = 0; i < 50; i++) {
-    ReadAltitude();
+    //ReadAltitude();
+    getFilteredAltitude();
   }
   //let's read the launch site altitude
   float sum = 0;
   for (int i = 0; i < 10; i++) {
-    sum += ReadAltitude();
+    //sum += ReadAltitude();
+    sum += getFilteredAltitude();
     delay(50);
   }
   initialAltitude = (long)(sum / 10.0);
@@ -360,6 +406,9 @@ void setup() {
     }
   } else {
     accel345.setRange(ADXL345_RANGE_16_G);
+    // offsets and gains measured by the calibration (command j), if any
+    accelCalLoad();
+    Serial.println(accelCalibrated ? F("Accelerometer calibrated") : F("Accelerometer not calibrated (command j)"));
   }
 
   int v_ret;
@@ -427,7 +476,8 @@ void loop() {
 
     button_loop();
 
-    currAltitude = (long)ReadAltitude() - initialAltitude;
+    //currAltitude = (long)ReadAltitude() - initialAltitude;
+    currAltitude = (long)getFilteredAltitude() - initialAltitude;
     if (liftOff)
       SendTelemetry(millis() - initialTime, 200);
     if (!( currAltitude > liftoffAltitude) )
@@ -471,14 +521,15 @@ void loop() {
 
 
         char temp [15];
-        sensors_event_t event345;
-        accel345.getEvent(&event345);
-        sprintf(temp, "x=%3.2f m/s", (float)event345.acceleration.x );
+        // calibrated acceleration (m/s2)
+        float ax = 0, ay = 0, az = 0;
+        accelReadCorrected(ax, ay, az);
+        sprintf(temp, "x=%3.2f m/s", ax );
         tft.println("");
         tft.println(temp);
-        sprintf(temp, "y=%3.2f m/s", (float)event345.acceleration.y );
+        sprintf(temp, "y=%3.2f m/s", ay );
         tft.println(temp);
-        sprintf(temp, "z=%3.2f m/s", (float)event345.acceleration.z );
+        sprintf(temp, "z=%3.2f m/s", az );
         tft.println(temp);
       }
 
@@ -523,27 +574,16 @@ void loop() {
 }
 
 
-/*
-   ReadAltitude()
-
-*/
-
-/*float ReadAltitude()
-  {
-  return KalmanCalc(bmp.readAltitude());
-  }*/
-
 #ifdef BMP085_180
 /*
    ReadAltitude()
    Read Altitude function for a BMP85 or 180 Bosch sensor
 
 */
-float ReadAltitude()
+/*float ReadAltitude()
 {
   return KalmanCalc(bmp.readAltitude());
-  //return bmp.readAltitude();
-}
+}*/
 #endif
 
 
@@ -555,7 +595,7 @@ float ReadAltitude()
 
 
 */
-double ReadAltitude()
+/*double ReadAltitude()
 {
   double T, P, A;
   char result = bmp.startMeasurment();
@@ -565,8 +605,9 @@ double ReadAltitude()
     A = KalmanCalc(bmp.altitude(P, P0));
   }
   return A;
-}
+}*/
 #endif
+
 /*
 
    enter_sleep()
@@ -727,7 +768,8 @@ void recordAltitude()
   while (!exitRecording)
   {
     //read current altitude
-    currAltitude = (ReadAltitude() - initialAltitude);
+    //currAltitude = (ReadAltitude() - initialAltitude);
+    currAltitude = (getFilteredAltitude() - initialAltitude);
 
     if ((currAltitude > liftoffAltitude) && !liftOff)
     {
@@ -751,7 +793,8 @@ void recordAltitude()
       unsigned long currentTime;
       unsigned long diffTime;
 
-      currAltitude = (ReadAltitude() - initialAltitude);
+      //currAltitude = (ReadAltitude() - initialAltitude);
+      currAltitude = (getFilteredAltitude() - initialAltitude);
 
       currentTime = millis() - initialTime;
 
@@ -761,7 +804,8 @@ void recordAltitude()
       prevTime = currentTime;
       //display
       char Altitude [15];
-      currAltitude = (long)ReadAltitude() - initialAltitude;
+      //currAltitude = (long)ReadAltitude() - initialAltitude;
+      currAltitude = (long)getFilteredAltitude() - initialAltitude;
       sprintf(Altitude, "Altitude = %i meters    ", currAltitude );
       tft.setCursor (0, STATUS_HEIGHT_BAR);
       tft.println("Recording in progress .....");
@@ -783,14 +827,15 @@ void recordAltitude()
       }
 
       char temp [15];
-      sensors_event_t event345;
-      accel345.getEvent(&event345);
-      sprintf(temp, "x=%3.2f m/s", (float)event345.acceleration.x );
+      // calibrated acceleration (m/s2)
+      float ax = 0, ay = 0, az = 0;
+      accelReadCorrected(ax, ay, az);
+      sprintf(temp, "x=%3.2f m/s", ax );
       tft.println("");
       tft.println(temp);
-      sprintf(temp, "y=%3.2f m/s", (float)event345.acceleration.y );
+      sprintf(temp, "y=%3.2f m/s", ay );
       tft.println(temp);
-      sprintf(temp, "z=%3.2f m/s", (float)event345.acceleration.z );
+      sprintf(temp, "z=%3.2f m/s", az );
       tft.println(temp);
 
       //record
@@ -810,11 +855,12 @@ void recordAltitude()
         logger.setFlightPressureData((long) pressure);
         #endif
 
-        sensors_event_t event345;
-        accel345.getEvent(&event345);
-        logger.setADXL345accelX((long) 1000 * event345.acceleration.x);
-        logger.setADXL345accelY((long) 1000 * event345.acceleration.y);
-        logger.setADXL345accelZ((long) 1000 * event345.acceleration.z);
+        // calibrated acceleration, logged in m/s2 * 1000
+        float lax = 0, lay = 0, laz = 0;
+        accelReadCorrected(lax, lay, laz);
+        logger.setADXL345accelX((long) (1000 * lax));
+        logger.setADXL345accelY((long) (1000 * lay));
+        logger.setADXL345accelZ((long) (1000 * laz));
 
 
         if ( (currentMemaddress + logger.getSizeOfFlightData())  > endAddress) {
@@ -862,6 +908,7 @@ void recordAltitude()
    g  FastReading off
    h  hello. Does not do much
    i  unused
+   j  accelerometer calibration: put the board on its 6 faces, any character stops it
    k  folowed by a number turn on or off the selected output
    l  list all flights
    m  followed by a number turn main loop on/off. if number is 1 then
@@ -976,6 +1023,12 @@ void interpretCommandBuffer(char *commandbuffer) {
   else if (commandbuffer[0] == 'i')
   {
     //exit continuity mode
+  }
+  // accelerometer calibration on the 6 faces of the board (see accelcal.h)
+  // nothing else is answered: the progress and the result are text lines
+  else if (commandbuffer[0] == 'j')
+  {
+    accelCalibrate();
   }
   //turn on or off the selected output
   else if (commandbuffer[0] == 'k')
@@ -1376,13 +1429,14 @@ void SendTelemetry(long sampleTime, int freq) {
     sprintf(temp, "%i,", -1);
     strcat(altiTelem, temp);
 
-    sensors_event_t event345;
-    accel345.getEvent(&event345);
-    sprintf(temp, "%i,", (int)(1000 * ((float)event345.acceleration.x)) );
+    // calibrated acceleration, sent in m/s2 * 1000
+    float tax = 0, tay = 0, taz = 0;
+    accelReadCorrected(tax, tay, taz);
+    sprintf(temp, "%i,", (int)(1000 * tax) );
     strcat(altiTelem, temp);
-    sprintf(temp, "%i,", (int)(1000 * ((float)event345.acceleration.y)) );
+    sprintf(temp, "%i,", (int)(1000 * tay) );
     strcat(altiTelem, temp);
-    sprintf(temp, "%i,", (int)(1000 * ((float)event345.acceleration.z)) );
+    sprintf(temp, "%i,", (int)(1000 * taz) );
     strcat(altiTelem, temp);
 
     unsigned int chk;
