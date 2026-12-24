@@ -19,7 +19,11 @@ The project depend on the following libraries
   - Adafruit ADXL345
   - Adafruit unified
   - Button2
-  - uiwidgets
+  - TFT_eWidget
+  - Pangodream_18650_CL (battery level)
+  - ESP32Tone
+
+The libraries for the BMP085/BMP180 and BMP280 pressure sensors are included with the code. Choose your sensor in the config.h file
   
 Compile with the following options:
 
